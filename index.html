@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>RFS: Tactical Destruction & Auto-Repair</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background: #010409;
+            font-family: 'Segoe UI', sans-serif;
+        }
+
+        #hud {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: #22c55e;
+            background: rgba(1, 4, 9, 0.9);
+            padding: 20px;
+            border: 2px solid #22c55e;
+            border-radius: 8px;
+            pointer-events: none;
+            width: 320px;
+            box-shadow: 0 0 15px rgba(34, 197, 94, 0.3);
+        }
+
+        .stat-row {
+            display: flex;
+            justify-content: space-between;
+            margin-bottom: 8px;
+            font-weight: bold;
+        }
+
+        .label {
+            color: #86efac;
+            font-size: 11px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+        }
+
+        .value {
+            font-family: 'Courier New', monospace;
+            font-size: 18px;
+        }
+
+        .warning {
+            color: #f87171;
+            animation: blink 0.4s infinite;
+        }
+
+        @keyframes blink {
+            50% {
+                opacity: 0;
+            }
+        }
+
+        #radar-ui {
+            position: absolute;
+            bottom: 30px;
+            right: 30px;
+            width: 150px;
+            height: 150px;
+            border: 2px solid #22c55e;
+            border-radius: 50%;
+            background: radial-gradient(circle, rgba(34, 197, 94, 0.1) 0%, rgba(0, 0, 0, 0.5) 100%);
+        }
+    </style>
+</head>
+
+<body>
+    <div id="hud">
+        <div style="text-align:center; color:#fbbf24; margin-bottom:10px; font-size: 1.2em;">MISSION LEVEL <span
+                id="lvl">1</span></div>
+        <div class="stat-row"><span class="label">Hostile Count:</span><span class="value" id="enmCount">0</span></div>
+        <hr style="border:0; border-top: 1px solid #14532d; margin:10px 0;">
+        <div class="stat-row"><span class="label">Speed:</span><span class="value"><span id="spd">0</span> KN</span>
+        </div>
+        <div class="stat-row"><span class="label">Altitude:</span><span class="value"><span id="alt">0</span> FT</span>
+        </div>
+        <div class="stat-row"><span class="label">Engine:</span><span id="p-eng" class="value">OK</span></div>
+        <div class="stat-row"><span class="label">Wing Grid:</span><span id="p-wng" class="value">OK</span></div>
+        <div class="stat-row"><span class="label">Gear:</span><span id="gearStat" class="value">UP</span></div>
+    </div>
+    <div id="radar-ui"></div>
+    <canvas id="gameCanvas"></canvas>
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+
+        const WORLD_GROUND = 4500;
+        const GRAVITY = 0.12;
+        const LAND_SPD = 50;
+        let level = 1;
+        let camera = { x: 0, y: 0 };
+        let bullets = [], enemyBullets = [], enemies = [], particles = [];
+        const keys = {};
+        const player = {
+            x: 1000, y: 1500, vy: 0, angle: 0, thrust: 4,
+            engineOK: true, wingOK: true, gearDown: false, gearAnim: 0,
+            dead: false, exploded: false, stalling: false
+        };
+
+        function spawnEnemies() {
+            enemies = [];
+            for (let i = 0; i < level * 2; i++) {
+                enemies.push({
+                    x: player.x + 2000 + (Math.random() * 2000), y: 500 + (Math.random() * 2000),
+                    angle: Math.PI, thrust: 4.2, vy: 0, vx: 0,
+                    engineOK: true, wingOK: true, alive: true, crashing: false,
+                    exploded: false, shootTimer: Math.random() * 60
+                });
+            }
+        }
+        spawnEnemies();
+
+        function createBlast(x, y, color, count = 20) {
+            for (let i = 0; i < count; i++) {
+                particles.push({
+                    x: x, y: y,
+                    vx: (Math.random() - 0.5) * 15,
+                    vy: (Math.random() - 0.5) * 15,
+                    life: 1.0,
+                    color: color || "#ff4500"
+                });
+            }
+        }
+
+        window.onkeydown = (e) => {
+            keys[e.code] = true;
+            if (e.code === 'KeyG') player.gearDown = !player.gearDown;
+        };
+        window.onkeyup = (e) => keys[e.code] = false;
+
+        function drawPlane(p, isPlayer) {
+            if (p.exploded) return;
+            ctx.save();
+            ctx.translate(p.x - camera.x, p.y - camera.y);
+            ctx.rotate(p.angle);
+            if (!p.engineOK || p.crashing) {
+                ctx.fillStyle = "rgba(100, 100, 100, 0.5)";
+                ctx.fillRect(-60, -5, 30, 10);
+                if (frame % 2 === 0) createBlast(p.x - 40, p.y, "#555", 1);
+            }
+            ctx.fillStyle = isPlayer ? "#94a3b8" : "#475569";
+            ctx.fillRect(-15, -45, 30, 15);
+            if (p.wingOK) ctx.fillRect(-15, 30, 30, 15);
+            ctx.fillStyle = isPlayer ? "#f8fafc" : "#1e293b";
+            ctx.beginPath(); ctx.ellipse(0, 0, 50, 12, 0, 0, Math.PI * 2); ctx.fill();
+            if (isPlayer && player.gearAnim > 0) {
+                ctx.fillStyle = "#000";
+                ctx.fillRect(-10, 5, 4, 15 * player.gearAnim);
+            }
+            ctx.restore();
+        }
+
+        function update() {
+            if (player.dead) return;
+
+            // Stall Logic
+            // In Canvas, -Math.PI/2 is facing 90 degrees UP
+            let pitch = Math.sin(player.angle); 
+            
+            if (player.engineOK) {
+                if (keys['ArrowRight']) player.thrust = Math.min(player.thrust + 0.1, 12);
+                if (keys['ArrowLeft']) player.thrust = Math.max(player.thrust - 0.1, 1);
+                
+                // If facing up (pitch is negative), bleed speed
+                if (pitch < -0.8) {
+                    player.thrust -= 0.05; 
+                }
+            } else { player.thrust *= 0.99; }
+
+            // Trigger Stall if speed is too low while tilted up
+            if (player.thrust < 2.0 && pitch < -0.5) {
+                player.stalling = true;
+            } else if (player.thrust > 3.0) {
+                player.stalling = false;
+            }
+
+            if (keys['ArrowUp']) player.angle -= 0.035;
+            if (keys['ArrowDown']) player.angle += 0.035;
+            if (!player.wingOK) player.angle += 0.04;
+
+            // Apply movement physics
+            let lift = player.stalling ? 0.05 : 0.24; // Loss of lift during stall
+            player.vy += GRAVITY - (Math.sin(-player.angle) * (player.thrust * lift));
+            
+            if (player.stalling) {
+                player.vy += 0.2; // Extra falling force
+                player.thrust *= 0.98; // Speed drops further in stall
+            }
+
+            player.x += Math.cos(player.angle) * player.thrust;
+            player.y += player.vy;
+            player.vy *= 0.98;
+
+            camera.x = player.x - canvas.width / 3;
+            camera.y = player.y - canvas.height / 2;
+
+            // HUD Updates
+            document.getElementById('spd').innerText = Math.floor(player.thrust * 18);
+            document.getElementById('alt').innerText = Math.max(0, Math.floor(WORLD_GROUND - player.y));
+            document.getElementById('enmCount').innerText = enemies.filter(e => e.alive && !e.exploded).length;
+            document.getElementById('lvl').innerText = level;
+            
+            const engHud = document.getElementById('p-eng');
+            if (player.stalling) {
+                engHud.innerText = "STALL";
+                engHud.className = "value warning";
+            } else {
+                engHud.innerText = player.engineOK ? "OK" : "FAIL";
+                engHud.className = player.engineOK ? "value" : "value warning";
+            }
+
+            document.getElementById('p-wng').innerText = player.wingOK ? "OK" : "FAIL";
+            document.getElementById('p-wng').className = player.wingOK ? "value" : "value warning";
+            document.getElementById('gearStat').innerText = player.gearDown ? "DOWN" : "UP";
+
+            if (player.gearDown) player.gearAnim = Math.min(1, player.gearAnim + 0.05);
+            else player.gearAnim = Math.max(0, player.gearAnim - 0.05);
+
+            if (keys['Space'] && frame % 8 === 0) {
+                bullets.push({
+                    x: player.x, y: player.y,
+                    vx: Math.cos(player.angle) * 90, vy: Math.sin(player.angle) *90,
+                   
+                });
+            }
+
+            enemies.forEach(enm => {
+                if (!enm.alive || enm.exploded) return;
+                if (enm.crashing) {
+                    enm.angle += 0.15; enm.vy += GRAVITY; enm.x += enm.vx; enm.y += enm.vy;
+                    if (enm.y >= WORLD_GROUND) {
+                        enm.exploded = true;
+                        createBlast(enm.x, enm.y, "#ffaa00", 40);
+                    }
+                } else {
+                    let dx = player.x - enm.x, dy = player.y - enm.y;
+                    enm.angle = Math.atan2(dy, dx);
+                    enm.x += Math.cos(enm.angle) * enm.thrust;
+                    enm.y += Math.sin(enm.angle) * enm.thrust;
+                    enm.shootTimer++;
+                    if (enm.shootTimer > 100) {
+                        enemyBullets.push({
+                            x: enm.x, y: enm.y,
+                            vx: Math.cos(enm.angle) * 18, vy: Math.sin(enm.angle) * 18,
+                            angle: enm.angle
+                        });
+                        enm.shootTimer = 0;
+                    }
+                }
+
+                bullets.forEach((b, bi) => {
+                    if (Math.hypot(b.x - enm.x, b.y - enm.y) < 55) {
+                        let hitRelX = (b.x - enm.x) * Math.cos(-enm.angle) - (b.y - enm.y) * Math.sin(-enm.angle);
+                        if (hitRelX < -25) {
+                            enm.exploded = true;
+                            createBlast(enm.x, enm.y, "#ff4500", 50);
+                        } else {
+                            if (Math.random() > 0.5) enm.engineOK = false;
+                            else enm.wingOK = false;
+                            enm.crashing = true;
+                            enm.vx = b.vx * 0.2;
+                        }
+                        bullets.splice(bi, 1);
+                    }
+                });
+            });
+
+            enemyBullets.forEach((b, bi) => {
+                if (Math.hypot(b.x - player.x, b.y - player.y) < 45) {
+                    let hitRelX = (b.x - player.x) * Math.cos(-player.angle) - (b.y - player.y) * Math.sin(-player.angle);
+                    if (hitRelX < -25) {
+                        player.exploded = true;
+                        createBlast(player.x, player.y, "#ff0000", 60);
+                        setTimeout(() => location.reload(), 2000);
+                        player.dead = true;
+                    } else {
+                        if (Math.random() > 0.5) player.engineOK = false;
+                        else player.wingOK = false;
+                    }
+                    enemyBullets.splice(bi, 1);
+                }
+            });
+
+            bullets.forEach(b => { b.x += b.vx; b.y += b.vy; });
+            enemyBullets.forEach(b => { b.x += b.vx; b.y += b.vy; });
+            particles.forEach((p, i) => {
+                p.x += p.vx; p.y += p.vy; p.life -= 0.02;
+                if (p.life <= 0) particles.splice(i, 1);
+            });
+
+            if (player.y > WORLD_GROUND - 40) {
+                if (player.x > 500 && player.x < 6000 && player.gearDown && (player.thrust * 18) <= LAND_SPD) {
+                    level++;
+                    alert("LANDING SUCCESSFUL. SYSTEMS REPAIRED.");
+                    repair();
+                } else if (!player.exploded) {
+                    player.exploded = true;
+                    createBlast(player.x, player.y, "#ffaa00", 50);
+                    setTimeout(() => location.reload(), 2000);
+                    player.dead = true;
+                }
+            }
+        }
+
+        function repair() {
+            player.engineOK = true; player.wingOK = true; player.stalling = false;
+            player.x = 1000; player.y = 1500; player.vy = 0; player.angle = 0; player.thrust = 4;
+            player.gearDown = false;
+            bullets = []; enemyBullets = [];
+            spawnEnemies();
+        }
+
+        function drawIndicators() {
+            enemies.forEach(enm => {
+                if (!enm.alive || enm.exploded || enm.crashing) return;
+                let dx = enm.x - camera.x, dy = enm.y - camera.y;
+                if (dx < 0 || dx > canvas.width || dy < 0 || dy > canvas.height) {
+                    let angle = Math.atan2(dy - canvas.height / 2, dx - canvas.width / 2);
+                    ctx.save();
+                    ctx.translate(canvas.width / 2 + Math.cos(angle) * 220, canvas.height / 2 + Math.sin(angle) * 220);
+                    ctx.rotate(angle);
+                    ctx.fillStyle = "#ef4444";
+                    ctx.beginPath(); ctx.moveTo(15, 0); ctx.lineTo(0, -8); ctx.lineTo(0, 8); ctx.fill();
+                    ctx.restore();
+                }
+            });
+        }
+
+        let frame = 0;
+        function loop() {
+            ctx.fillStyle = "#010409"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = "#fff";
+            for (let i = 0; i < 30; i++) {
+                let x = (i * 900 - camera.x * 0.05) % canvas.width;
+                let y = (i * 700 - camera.y * 0.05) % canvas.height;
+                ctx.fillRect(x < 0 ? x + canvas.width : x, y < 0 ? y + canvas.height : y, 1, 1);
+            }
+            ctx.fillStyle = "#161b22"; ctx.fillRect(500 - camera.x, WORLD_GROUND - camera.y, 5500, 40);
+            ctx.fillStyle = "#30363d"; for (let i = 0; i < 40; i++) ctx.fillRect(600 + i * 140 - camera.x, WORLD_GROUND + 15 - camera.y, 50, 5);
+
+            update();
+            drawPlane(player, true);
+            enemies.forEach(e => drawPlane(e, false));
+            drawIndicators();
+
+            particles.forEach(p => {
+                ctx.fillStyle = p.color; ctx.globalAlpha = p.life;
+                ctx.fillRect(p.x - camera.x, p.y - camera.y, 4, 4);
+            });
+            ctx.globalAlpha = 1;
+
+            ctx.fillStyle = "#22c55e";
+            bullets.forEach(b => {
+                ctx.save();
+                ctx.translate(b.x - camera.x, b.y - camera.y);
+                ctx.rotate(b.angle);
+                ctx.fillRect(0, -1.5, 15, 3);
+                ctx.restore();
+            });
+
+            ctx.fillStyle = "#ef4444";
+            enemyBullets.forEach(b => {
+                ctx.save();
+                ctx.translate(b.x - camera.x, b.y - camera.y);
+                ctx.rotate(b.angle);
+                ctx.fillRect(0, -1.5, 10, 3);
+                ctx.restore();
+            });
+
+            frame++;
+            requestAnimationFrame(loop);
+        }
+        loop();
+    </script>
+</body>
+
+</html>
